@@ -1,0 +1,647 @@
+```react
+import React, { useState, useEffect, useRef } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  collection, 
+  updateDoc, 
+  onSnapshot 
+} from 'firebase/firestore';
+import { 
+  User, 
+  Play, 
+  Users, 
+  Plus, 
+  LogOut, 
+  Volume2, 
+  VolumeX, 
+  Award, 
+  Check, 
+  UserPlus, 
+  ArrowLeft, 
+  RefreshCw, 
+  Send, 
+  Zap, 
+  Clock, 
+  HelpCircle,
+  Sparkles
+} from 'lucide-react';
+
+// ==========================================
+// 1. FIREBASE CONFIG & INITIALIZATION
+// ==========================================
+const firebaseConfig = typeof __firebase_config !== 'undefined' 
+  ? JSON.parse(__firebase_config) 
+  : {
+      apiKey: "",
+      authDomain: "mock-uno-app.firebaseapp.com",
+      projectId: "mock-uno-app",
+      storageBucket: "mock-uno-app.appspot.com",
+      messagingSenderId: "123456789",
+      appId: "1:1234:web:1234"
+    };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'classic-uno-game-99';
+
+// ==========================================
+// 2. AUDIO SYNTHESIZER (Web Audio API)
+// ==========================================
+class SoundController {
+  constructor() {
+    this.ctx = null;
+    this.muted = false;
+  }
+  init() {
+    if (!this.ctx) {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+  }
+  playTone(freq, type, duration, delay = 0) {
+    if (this.muted) return;
+    this.init();
+    setTimeout(() => {
+      try {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(0.15, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.ctx.destination);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+      } catch (e) {
+        console.warn("Audio Context blocked or failed:", e);
+      }
+    }, delay * 1000);
+  }
+  playDraw() {
+    this.playTone(300, 'triangle', 0.1);
+    this.playTone(450, 'triangle', 0.15, 0.05);
+  }
+  playCard() {
+    this.playTone(600, 'sine', 0.08);
+    this.playTone(400, 'sine', 0.08, 0.05);
+  }
+  playSpecial() {
+    this.playTone(520, 'square', 0.1);
+    this.playTone(780, 'square', 0.1, 0.08);
+    this.playTone(1040, 'square', 0.2, 0.16);
+  }
+  playUno() {
+    this.playTone(800, 'sawtooth', 0.15);
+    this.playTone(1200, 'sawtooth', 0.3, 0.1);
+  }
+  playWin() {
+    const scale = [523.25, 587.33, 659.25, 698.46, 783.99, 880.00, 987.77, 1046.50];
+    scale.forEach((freq, index) => {
+      this.playTone(freq, 'sine', 0.15, index * 0.12);
+    });
+  }
+  playLose() {
+    this.playTone(400, 'sawtooth', 0.2);
+    this.playTone(300, 'sawtooth', 0.25, 0.15);
+    this.playTone(200, 'sawtooth', 0.4, 0.3);
+  }
+}
+const sounds = new SoundController();
+
+// ==========================================
+// 3. GAME CONSTANTS & GENERATOR
+// ==========================================
+const COLORS = ['red', 'blue', 'green', 'yellow'];
+const SPECIALS = ['skip', 'reverse', 'draw2'];
+const WILD_CARDS = ['wild', 'wild4'];
+
+const AVATARS = [
+  '🦊', '🦁', '🐼', '🐯', '🐙', '🦖', '🦄', '🐝', '🐧', '🐸', '🐨', '🤖'
+];
+
+const BOT_NAMES = [
+  'UnoBot Alpha', 'CardMaster Bot', 'Wild Fox', 'Reverse King', 'Skip Queen', 'DrawFour Pro'
+];
+
+const generateDeck = () => {
+  let deck = [];
+  let id = 1;
+
+  COLORS.forEach(color => {
+    // Zero
+    deck.push({ id: id++, color, value: '0', type: 'number' });
+    // 1 to 9 (two of each)
+    for (let i = 1; i <= 9; i++) {
+      deck.push({ id: id++, color, value: i.toString(), type: 'number' });
+      deck.push({ id: id++, color, value: i.toString(), type: 'number' });
+    }
+    // Specials: Skip, Reverse, Draw 2 (two of each)
+    SPECIALS.forEach(spec => {
+      deck.push({ id: id++, color, value: spec, type: spec });
+      deck.push({ id: id++, color, value: spec, type: spec });
+    });
+  });
+
+  // Wild and Wild Draw 4 (four of each)
+  for (let i = 0; i < 4; i++) {
+    deck.push({ id: id++, color: 'wild', value: 'wild', type: 'wild' });
+    deck.push({ id: id++, color: 'wild', value: 'wild4', type: 'wild4' });
+  }
+
+  // Shuffle deck
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+};
+
+// ==========================================
+// 4. MAIN COMPONENT
+// ==========================================
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [profile, setProfile] = useState({
+    name: 'Player ' + Math.floor(1000 + Math.random() * 9000),
+    avatar: AVATARS[0],
+    powerSoonWins: 0,
+    powerSoonLevel: 1,
+    powerSoonXp: 100
+  });
+
+  const [currentScreen, setCurrentScreen] = useState('menu'); // menu, lobby, game, edit-profile
+  const [activeRoom, setActiveRoom] = useState(null);
+  const [isOfflineMode, setIsOfflineMode] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [roomList, setRoomList] = useState([]);
+  const [newRoomName, setNewRoomName] = useState('');
+  const [isLoading, setIsLoading] = useState(false);
+  
+  // Game Play State (for Offline / Online synchronizations)
+  const [gameState, setGameState] = useState({
+    players: [], // { uid, name, avatar, hand: [], isBot: false, isReady: false, hasShoutedUno: false }
+    deck: [],
+    discardPile: [],
+    currentPlayerIndex: 0,
+    direction: 1, // 1 for clockwise, -1 counter-clockwise
+    activeColor: '',
+    activeValue: '',
+    hasDrawnThisTurn: false,
+    selectedWildColor: null,
+    winner: null,
+    gameLogs: ['Welcome to UNO!'],
+    pendingChallenge: false
+  });
+
+  const [chosenWildColor, setChosenWildColor] = useState(null);
+  const [showWildModal, setShowWildModal] = useState(false);
+  const [notification, setNotification] = useState(null);
+
+  // Firestore room listener reference
+  const unsubscribeRoomRef = useRef(null);
+
+  // Load Saved Profile / Init Firebase Auth
+  useEffect(() => {
+    const saved = localStorage.getItem('uno_profile_2026');
+    if (saved) {
+      setProfile(JSON.parse(saved));
+    }
+
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth initialization error:", err);
+      }
+    };
+    initAuth();
+
+    const unsubscribe = onAuthStateChanged(auth, (usr) => {
+      if (usr) {
+        setUser(usr);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Sync Room List for Online mode
+  useEffect(() => {
+    if (!user) return;
+    const roomsCol = collection(db, 'artifacts', appId, 'public', 'data', 'rooms');
+    const unsub = onSnapshot(roomsCol, (snapshot) => {
+      const list = [];
+      snapshot.forEach(doc => {
+        list.push({ id: doc.id, ...doc.data() });
+      });
+      setRoomList(list.filter(r => r.status === 'waiting' || r.status === 'playing'));
+    }, (err) => {
+      console.warn("Error loading room list:", err);
+    });
+    return () => unsub();
+  }, [user]);
+
+  // Handle Offline Bot turns when active
+  useEffect(() => {
+    if (!isOfflineMode || gameState.winner || gameState.players.length === 0) return;
+    const currentPlayer = gameState.players[gameState.currentPlayerIndex];
+    if (currentPlayer && currentPlayer.isBot) {
+      const timer = setTimeout(() => {
+        executeBotTurn(currentPlayer);
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [gameState.currentPlayerIndex, isOfflineMode, gameState.winner]);
+
+  // Handle Online Bot turns (only executed by the room Host)
+  useEffect(() => {
+    if (isOfflineMode || !activeRoom || gameState.winner || gameState.players.length === 0) return;
+    const currentPlayer = gameState.players[gameState.currentPlayerIndex];
+    const isHost = activeRoom.hostId === user?.uid;
+
+    if (isHost && currentPlayer && currentPlayer.isBot) {
+      const timer = setTimeout(() => {
+        executeBotTurn(currentPlayer);
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [gameState.currentPlayerIndex, isOfflineMode, activeRoom, gameState.winner, user]);
+
+  // Show Notifications briefly
+  const triggerNotification = (text) => {
+    setNotification(text);
+    setTimeout(() => {
+      setNotification(null);
+    }, 3000);
+  };
+
+  // Add a log entry helper
+  const addLog = (msg) => {
+    setGameState(prev => ({
+      ...prev,
+      gameLogs: [msg, ...prev.gameLogs].slice(0, 30)
+    }));
+  };
+
+  // Profile Save
+  const saveProfile = (newProfile) => {
+    setProfile(newProfile);
+    localStorage.setItem('uno_profile_2026', JSON.stringify(newProfile));
+    setCurrentScreen('menu');
+    triggerNotification('Profile updated successfully!');
+  };
+
+  // Toggle Mute
+  const toggleMute = () => {
+    sounds.muted = !isMuted;
+    setIsMuted(!isMuted);
+  };
+
+  // ==========================================
+  // 5. UNO GAMEPLAY CORE LOGIC
+  // ==========================================
+
+  const startOfflineGame = (botCount = 3) => {
+    sounds.playSpecial();
+    setIsOfflineMode(true);
+    const deck = generateDeck();
+    const players = [
+      { 
+        uid: user?.uid || 'player-1', 
+        name: profile.name, 
+        avatar: profile.avatar, 
+        hand: [], 
+        isBot: false, 
+        isReady: true,
+        hasShoutedUno: false 
+      }
+    ];
+
+    for (let i = 0; i < botCount; i++) {
+      players.push({
+        uid: `bot-${i + 1}`,
+        name: BOT_NAMES[i % BOT_NAMES.length],
+        avatar: AVATARS[Math.floor(Math.random() * AVATARS.length)],
+        hand: [],
+        isBot: true,
+        isReady: true,
+        hasShoutedUno: false
+      });
+    }
+
+    // Deal 7 cards each
+    players.forEach(p => {
+      p.hand = deck.splice(0, 7);
+    });
+
+    // Determine initial discard
+    let firstCard = deck.pop();
+    while (firstCard.color === 'wild' || firstCard.color === 'wild4') {
+      deck.unshift(firstCard);
+      firstCard = deck.pop();
+    }
+
+    setGameState({
+      players,
+      deck,
+      discardPile: [firstCard],
+      currentPlayerIndex: 0,
+      direction: 1,
+      activeColor: firstCard.color,
+      activeValue: firstCard.value,
+      hasDrawnThisTurn: false,
+      selectedWildColor: null,
+      winner: null,
+      gameLogs: [`Game started! ${firstCard.color.toUpperCase()} ${firstCard.value} is on top.`],
+      pendingChallenge: false
+    });
+
+    setCurrentScreen('game');
+  };
+
+  const checkCardPlayable = (card, activeColor, activeValue) => {
+    if (card.color === 'wild' || card.color === 'wild4') return true;
+    return card.color === activeColor || card.value === activeValue;
+  };
+
+  const playCard = (playerUid, cardId, chosenColor = null) => {
+    const playerIndex = gameState.players.findIndex(p => p.uid === playerUid);
+    if (playerIndex !== gameState.currentPlayerIndex) {
+      triggerNotification("It's not your turn!");
+      return;
+    }
+
+    const player = gameState.players[playerIndex];
+    const cardIndex = player.hand.findIndex(c => c.id === cardId);
+    if (cardIndex === -1) return;
+
+    const card = player.hand[cardIndex];
+
+    if (!checkCardPlayable(card, gameState.activeColor, gameState.activeValue)) {
+      triggerNotification("That card cannot be played!");
+      return;
+    }
+
+    // Sound effect
+    if (card.color === 'wild' || card.color === 'wild4' || ['skip', 'reverse', 'draw2'].includes(card.value)) {
+      sounds.playSpecial();
+    } else {
+      sounds.playCard();
+    }
+
+    // Construct new game state parameters
+    let nextPlayers = gameState.players.map((p, idx) => {
+      if (idx === playerIndex) {
+        const nextHand = [...p.hand];
+        nextHand.splice(cardIndex, 1);
+        return { 
+          ...p, 
+          hand: nextHand,
+          // Reset UNO shout flag if they played but forgot to shout when they had 2 cards remaining
+          hasShoutedUno: nextHand.length === 1 ? p.hasShoutedUno : false
+        };
+      }
+      return p;
+    });
+
+    let nextDirection = gameState.direction;
+    let nextActiveColor = card.color === 'wild' || card.color === 'wild4' ? chosenColor : card.color;
+    let nextActiveValue = card.value;
+    let nextLogs = [...gameState.gameLogs];
+
+    // Log the action
+    nextLogs.unshift(`${player.name} played ${card.color !== 'wild' && card.color !== 'wild4' ? card.color.toUpperCase() : ''} ${card.value.toUpperCase()}${chosenColor ? ` (Color set to ${chosenColor.toUpperCase()})` : ''}`);
+
+    let cardsToDraw = 0;
+    let skipNext = false;
+
+    if (card.value === 'reverse') {
+      nextDirection = -nextDirection;
+      nextLogs.unshift("Play direction reversed!");
+      if (nextPlayers.length === 2) {
+        // In 2 player game, reverse acts as a skip
+        skipNext = true;
+      }
+    } else if (card.value === 'skip') {
+      skipNext = true;
+    } else if (card.value === 'draw2') {
+      cardsToDraw = 2;
+      skipNext = true;
+    } else if (card.value === 'wild4') {
+      cardsToDraw = 4;
+      skipNext = true;
+    }
+
+    // Draw card penalty logic if next is skipped/punished
+    let nextDeck = [...gameState.deck];
+    let nextDiscard = [...gameState.discardPile, card];
+
+    // Calculate next player index
+    let nextPlayerIndex = (playerIndex + nextDirection + nextPlayers.length) % nextPlayers.length;
+
+    if (cardsToDraw > 0) {
+      const targetPlayer = nextPlayers[nextPlayerIndex];
+      const drawn = [];
+      for (let i = 0; i < cardsToDraw; i++) {
+        if (nextDeck.length === 0) {
+          nextDeck = reshuffleDiscardIntoDeck(nextDiscard);
+        }
+        if (nextDeck.length > 0) {
+          drawn.push(nextDeck.pop());
+        }
+      }
+      targetPlayer.hand.push(...drawn);
+      nextLogs.unshift(`${targetPlayer.name} draws ${cardsToDraw} cards and skips their turn!`);
+      // Advance past the punished player
+      nextPlayerIndex = (nextPlayerIndex + nextDirection + nextPlayers.length) % nextPlayers.length;
+    } else if (skipNext) {
+      const skippedPlayer = nextPlayers[nextPlayerIndex];
+      nextLogs.unshift(`${skippedPlayer.name}'s turn is skipped!`);
+      nextPlayerIndex = (nextPlayerIndex + nextDirection + nextPlayers.length) % nextPlayers.length;
+    }
+
+    // Check Win Condition
+    let nextWinner = gameState.winner;
+    if (nextPlayers[playerIndex].hand.length === 0) {
+      nextWinner = nextPlayers[playerIndex];
+      nextLogs.unshift(`🏆 ${nextWinner.name} wins the game!`);
+      sounds.playWin();
+      // Apply Custom User Profile Reward "Power Soon"
+      if (nextWinner.uid === user?.uid) {
+        setProfile(prev => {
+          const updated = {
+            ...prev,
+            powerSoonWins: prev.powerSoonWins + 1,
+            powerSoonXp: prev.powerSoonXp + 150,
+            powerSoonLevel: Math.floor((prev.powerSoonWins + 1) / 3) + 1
+          };
+          localStorage.setItem('uno_profile_2026', JSON.stringify(updated));
+          return updated;
+        });
+      }
+    }
+
+    // Auto-check for missed UNO call if turn changes and user has 1 card left without shouting UNO
+    const prePlayHandCount = player.hand.length;
+    if (prePlayHandCount === 2 && !player.hasShoutedUno && player.uid === user?.uid) {
+      // Penalty: Draw 2 cards if they didn't call UNO before ending turn
+      const penaltyCards = [];
+      for (let i = 0; i < 2; i++) {
+        if (nextDeck.length === 0) nextDeck = reshuffleDiscardIntoDeck(nextDiscard);
+        if (nextDeck.length > 0) penaltyCards.push(nextDeck.pop());
+      }
+      nextPlayers[playerIndex].hand.push(...penaltyCards);
+      nextLogs.unshift(`⚠️ ${player.name} forgot to call UNO! Penalty: drew 2 cards.`);
+      triggerNotification("Missed UNO! Drew 2 cards penalty.");
+    }
+
+    const nextState = {
+      ...gameState,
+      players: nextPlayers,
+      deck: nextDeck,
+      discardPile: nextDiscard,
+      currentPlayerIndex: nextPlayerIndex,
+      direction: nextDirection,
+      activeColor: nextActiveColor,
+      activeValue: nextActiveValue,
+      hasDrawnThisTurn: false,
+      winner: nextWinner,
+      gameLogs: nextLogs.slice(0, 30)
+    };
+
+    setGameState(nextState);
+
+    // Sync to Firestore if in online room
+    if (!isOfflineMode && activeRoom) {
+      updateRoomGameState(nextState);
+    }
+  };
+
+  const reshuffleDiscardIntoDeck = (discard) => {
+    if (discard.length <= 1) return [];
+    const topCard = discard[discard.length - 1];
+    const rest = discard.slice(0, -1);
+    // Shuffle
+    for (let i = rest.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [rest[i], rest[j]] = [rest[j], rest[i]];
+    }
+    return rest;
+  };
+
+  const drawCard = (playerUid) => {
+    const playerIndex = gameState.players.findIndex(p => p.uid === playerUid);
+    if (playerIndex !== gameState.currentPlayerIndex) {
+      triggerNotification("It's not your turn!");
+      return;
+    }
+
+    if (gameState.hasDrawnThisTurn) {
+      // If already drew, pass turn immediately
+      passTurn(playerUid);
+      return;
+    }
+
+    sounds.playDraw();
+
+    let nextDeck = [...gameState.deck];
+    let nextDiscard = [...gameState.discardPile];
+
+    if (nextDeck.length === 0) {
+      nextDeck = reshuffleDiscardIntoDeck(nextDiscard);
+    }
+
+    if (nextDeck.length === 0) {
+      triggerNotification("No more cards in the deck!");
+      return;
+    }
+
+    const drawnCard = nextDeck.pop();
+    const nextPlayers = gameState.players.map((p, idx) => {
+      if (idx === playerIndex) {
+        return { 
+          ...p, 
+          hand: [...p.hand, drawnCard],
+          hasShoutedUno: false // Reset UNO shout flag on drawing
+        };
+      }
+      return p;
+    });
+
+    const isPlayable = checkCardPlayable(drawnCard, gameState.activeColor, gameState.activeValue);
+    const nextLogs = [`${nextPlayers[playerIndex].name} drew a card.`, ...gameState.gameLogs];
+
+    let nextState = {
+      ...gameState,
+      players: nextPlayers,
+      deck: nextDeck,
+      gameLogs: nextLogs.slice(0, 30),
+      hasDrawnThisTurn: true
+    };
+
+    setGameState(nextState);
+
+    // Sync to firestore if online
+    if (!isOfflineMode && activeRoom) {
+      updateRoomGameState(nextState);
+    }
+
+    // Auto pass if drawn card is not playable (only for humans; bot has its own logic)
+    if (!isPlayable && !nextPlayers[playerIndex].isBot) {
+      triggerNotification("No playable card drawn. Tap 'Pass' to end turn.");
+    }
+  };
+
+  const passTurn = (playerUid) => {
+    const playerIndex = gameState.players.findIndex(p => p.uid === playerUid);
+    if (playerIndex !== gameState.currentPlayerIndex) return;
+
+    const nextPlayerIndex = (playerIndex + gameState.direction + gameState.players.length) % gameState.players.length;
+    const nextLogs = [`${gameState.players[playerIndex].name} passed the turn.`, ...gameState.gameLogs];
+
+    const nextState = {
+      ...gameState,
+      currentPlayerIndex: nextPlayerIndex,
+      hasDrawnThisTurn: false,
+      gameLogs: nextLogs.slice(0, 30)
+    };
+
+    setGameState(nextState);
+
+    if (!isOfflineMode && activeRoom) {
+      updateRoomGameState(nextState);
+    }
+  };
+
+  const shoutUno = (playerUid) => {
+    sounds.playUno();
+    const nextPlayers = gameState.players.map(p => {
+      if (p.uid === playerUid) {
+        return { ...p, hasShoutedUno: true };
+      }
+      return p;
+    });
+
+    const triggerPlayer = gameState.players.find(p => p.uid === playerUid);
+    const nextLogs = [`🚨 "${triggerPlayer.name}" shouted UNO!`, ...gameState.gameLogs];
+
+    triggerNotification(`${triggerPlayer.name} declared UNO!`);
+
+    const nextState = {
+      ...gameState,
+      players: nextPlayers,
+      gameLogs: nex
